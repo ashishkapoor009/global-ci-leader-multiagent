@@ -1,6 +1,6 @@
 """
 Streamlit App: Global Continuous Improvement (CI) Leader — Multi-Agent Career & Transformation Suite
-Powered by Groq (`openai/gpt-oss-120b`) + LangGraph.
+Powered by OpenAI + LangGraph.
 """
 
 from __future__ import annotations
@@ -11,12 +11,16 @@ import inspect
 import streamlit as st
 
 import ci_agents
+
+if not hasattr(ci_agents, "OPENAI_MODEL"):  # stale module after a hot reload
+    importlib.reload(ci_agents)
+
 from ci_agents import (
-    GROQ_MODEL,
+    OPENAI_MODEL,
     build_ci_graph,
     build_playbook_markdown,
     evaluate_mock_answer,
-    resolve_groq_api_key,
+    resolve_openai_api_key,
     resolve_secret,
     send_playbook_email,
 )
@@ -25,11 +29,11 @@ from ci_agents import (
 if "webhook_url_override" not in inspect.signature(send_playbook_email).parameters:
     importlib.reload(ci_agents)
     from ci_agents import (
-        GROQ_MODEL,
+        OPENAI_MODEL,
         build_ci_graph,
         build_playbook_markdown,
         evaluate_mock_answer,
-        resolve_groq_api_key,
+        resolve_openai_api_key,
         resolve_secret,
         send_playbook_email,
     )
@@ -103,7 +107,7 @@ st.markdown(
     f"""
     <div class="hero-box">
         <h1>🎯 Global Continuous Improvement Leader — Multi-Agent Prep Studio</h1>
-        <p>Hybrid Multi-Agent System (Orchestrator → Parallel Specialists → Maker-Checker Gate + Mock Panelist) powered by Groq <code>{GROQ_MODEL}</code></p>
+        <p>Hybrid Multi-Agent System (Orchestrator → Parallel Specialists → Maker-Checker Gate + Mock Panelist) powered by OpenAI <code>{OPENAI_MODEL}</code></p>
         <span class="badge">Orchestrator + Router</span>
         <span class="badge">Parallel Level-2 Specialists</span>
         <span class="badge">Maker-Checker Reflection</span>
@@ -119,13 +123,13 @@ st.markdown(
 with st.sidebar:
     st.header("⚙️ Role & Context Profile")
 
-    detected_key = resolve_groq_api_key()
+    detected_key = resolve_openai_api_key()
     if detected_key:
-        st.success("Groq API key loaded from environment / secrets.", icon="✅")
+        st.success("OpenAI API key loaded from environment / secrets.", icon="✅")
         manual_key = ""
     else:
-        st.warning("No GROQ_API_KEY detected in .env or secrets.toml.", icon="⚠️")
-        manual_key = st.text_input("Enter Groq API Key", type="password")
+        st.warning("No OPENAI_API_KEY detected in .env or secrets.toml.", icon="⚠️")
+        manual_key = st.text_input("Enter OpenAI API Key", type="password")
 
     industry = st.selectbox(
         "Industry / Vertical",
@@ -234,9 +238,9 @@ if "mock_eval" not in st.session_state:
     st.session_state.mock_eval = None
 
 if run_btn:
-    effective_key = resolve_groq_api_key(manual_key)
+    effective_key = resolve_openai_api_key(manual_key)
     if not effective_key:
-        st.error("Please provide a valid `GROQ_API_KEY` in `.streamlit/secrets.toml`, `.env`, or the sidebar.")
+        st.error("Please provide a valid `OPENAI_API_KEY` in `.streamlit/secrets.toml`, `.env`, or the sidebar.")
     else:
         profile = {
             "industry": industry,
@@ -264,7 +268,7 @@ if run_btn:
             "revision_round": 0,
             "trace_log": [],
         }
-        with st.status("Running Multi-Agent LangGraph Pipeline on Groq...", expanded=True) as status:
+        with st.status("Running Multi-Agent LangGraph Pipeline on OpenAI...", expanded=True) as status:
             st.write("1️⃣ **Orchestrator** calibrating executive profile & KPIs...")
             graph = get_compiled_graph()
             result = graph.invoke(initial_state)
@@ -427,7 +431,7 @@ else:
             if not user_draft.strip():
                 st.warning("Please enter your practice answer first.")
             else:
-                effective_key = resolve_groq_api_key(manual_key)
+                effective_key = resolve_openai_api_key(manual_key)
                 with st.spinner("Mock Executive Panelist is grading your response..."):
                     st.session_state.mock_eval = evaluate_mock_answer(
                         effective_key, res["profile"], selected_q, user_draft

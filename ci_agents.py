@@ -30,7 +30,7 @@ from typing import Annotated, Any, Literal
 import requests
 from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage, SystemMessage
-from langchain_groq import ChatGroq
+from langchain_openai import ChatOpenAI
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
 from typing_extensions import TypedDict
@@ -39,7 +39,7 @@ from email_template import build_playbook_html
 
 load_dotenv(override=True)
 
-GROQ_MODEL = "openai/gpt-oss-120b"
+DEFAULT_OPENAI_MODEL = "gpt-4.1-mini"  # override with the OPENAI_MODEL secret
 MAX_REVISIONS = 1
 
 
@@ -60,35 +60,36 @@ def resolve_secret(name: str, explicit_value: str | None = None) -> str:
     return ""
 
 
-def resolve_groq_api_key(explicit_key: str | None = None) -> str:
-    """Resolve GROQ_API_KEY from explicit arg, env var, or Streamlit secrets."""
-    return resolve_secret("GROQ_API_KEY", explicit_key)
+def resolve_openai_api_key(explicit_key: str | None = None) -> str:
+    """Resolve OPENAI_API_KEY from explicit arg, env var, or Streamlit secrets."""
+    return resolve_secret("OPENAI_API_KEY", explicit_key)
 
 
-def get_groq_llm(
+OPENAI_MODEL = resolve_secret("OPENAI_MODEL") or DEFAULT_OPENAI_MODEL
+
+
+def get_openai_llm(
     api_key: str | None = None,
     temperature: float = 0.2,
     max_tokens: int = 2600,
-    reasoning_effort: str = "low",
-) -> ChatGroq:
-    """Return a configured ChatGroq client for openai/gpt-oss-120b."""
-    key = resolve_groq_api_key(api_key)
+) -> ChatOpenAI:
+    """Return a configured ChatOpenAI client."""
+    key = resolve_openai_api_key(api_key)
     if not key:
         raise ValueError(
-            "GROQ_API_KEY is missing. Add it to .env, .streamlit/secrets.toml, or Streamlit Cloud Secrets."
+            "OPENAI_API_KEY is missing. Add it to .env, .streamlit/secrets.toml, or Streamlit Cloud Secrets."
         )
-    return ChatGroq(
-        model=GROQ_MODEL,
+    return ChatOpenAI(
+        model=OPENAI_MODEL,
         api_key=key,
         temperature=temperature,
         max_tokens=max_tokens,
-        reasoning_effort=reasoning_effort,
         max_retries=6,
     )
 
 
 # ---------------------------------------------------------------------------
-# Structured Output Schemas (enforced via Groq json_schema)
+# Structured Output Schemas (enforced via OpenAI JSON mode)
 # ---------------------------------------------------------------------------
 
 
@@ -222,12 +223,12 @@ def _format_profile_text(profile: dict[str, Any]) -> str:
 
 
 def _invoke_structured(
-    llm: ChatGroq,
+    llm: ChatOpenAI,
     schema_cls: type[BaseModel],
     system_prompt: str,
     human_prompt: str,
 ) -> BaseModel:
-    """Invoke ChatGroq with json_mode + Pydantic validation and 1 automatic retry."""
+    """Invoke ChatOpenAI with json_mode + Pydantic validation and 1 automatic retry."""
     schema_fields = ", ".join(schema_cls.model_fields.keys())
     full_system = (
         f"{system_prompt}\n\n"
@@ -257,7 +258,7 @@ def _invoke_structured(
 def orchestrator_node(state: CIPrepState) -> dict[str, Any]:
     """Orchestrator / Router: builds the Executive Calibration Brief."""
     t0 = time.perf_counter()
-    llm = get_groq_llm(state.get("api_key"), temperature=0.1, max_tokens=1600)
+    llm = get_openai_llm(state.get("api_key"), temperature=0.1, max_tokens=1600)
 
     system_content = (
         "You are the Chief Transformation Officer & Executive Career Orchestrator for "
@@ -295,7 +296,7 @@ def _run_interview_strategist(
     critique: str = "",
 ) -> tuple[dict[str, Any], float]:
     t0 = time.perf_counter()
-    llm = get_groq_llm(api_key, temperature=0.25, max_tokens=5000)
+    llm = get_openai_llm(api_key, temperature=0.25, max_tokens=5000)
 
     critique_block = (
         f"\n\nMAKER-CHECKER CRITIQUE TO ADDRESS IN THIS REVISION:\n{critique}"
@@ -339,7 +340,7 @@ def _run_roadmap_architect(
     critique: str = "",
 ) -> tuple[dict[str, Any], float]:
     t0 = time.perf_counter()
-    llm = get_groq_llm(api_key, temperature=0.2, max_tokens=3200)
+    llm = get_openai_llm(api_key, temperature=0.2, max_tokens=3200)
 
     critique_block = (
         f"\n\nMAKER-CHECKER CRITIQUE TO ADDRESS IN THIS REVISION:\n{critique}"
@@ -440,7 +441,7 @@ def parallel_specialists_node(state: CIPrepState) -> dict[str, Any]:
 def checker_node(state: CIPrepState) -> dict[str, Any]:
     """Maker-Checker Quality Gate: evaluates executive rigor & metric specificity."""
     t0 = time.perf_counter()
-    llm = get_groq_llm(state.get("api_key"), temperature=0.0, max_tokens=1200)
+    llm = get_openai_llm(state.get("api_key"), temperature=0.0, max_tokens=1200)
 
     system_content = (
         "You are an Executive Bar Reviewer (CHRO + COO) auditing preparation materials for a "
@@ -501,7 +502,7 @@ def build_playbook_markdown(state: dict[str, Any]) -> str:
     lines = [
         "# Global Continuous Improvement Leader — Executive Prep Playbook",
         "",
-        f"**Model:** `{GROQ_MODEL}` (Groq)  ",
+        f"**Model:** `{OPENAI_MODEL}` (OpenAI)  ",
         f"**Target Archetype:** {brief.get('target_archetype', 'N/A')}  ",
         f"**Executive Bar Review Score:** {review.get('score', 'N/A')}/10 ({review.get('verdict', 'N/A')})",
         "",
@@ -802,7 +803,7 @@ def evaluate_mock_answer(
     user_answer: str,
 ) -> dict[str, Any]:
     """Mock Executive Panelist: grades a user's practice answer and provides an upgraded version."""
-    llm = get_groq_llm(api_key, temperature=0.2, max_tokens=2000)
+    llm = get_openai_llm(api_key, temperature=0.2, max_tokens=2000)
 
     system_content = (
         "You are a tough C-Suite Interview Panelist evaluating a candidate for a Global "
