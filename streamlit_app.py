@@ -10,6 +10,7 @@ import streamlit as st
 from ci_agents import (
     GROQ_MODEL,
     build_ci_graph,
+    build_playbook_markdown,
     evaluate_mock_answer,
     resolve_groq_api_key,
 )
@@ -74,82 +75,6 @@ st.markdown(
 @st.cache_resource
 def get_compiled_graph():
     return build_ci_graph()
-
-
-def build_markdown_export(state: dict) -> str:
-    """Compile all generated outputs into a clean downloadable Markdown playbook."""
-    profile = state.get("profile", {})
-    brief = state.get("brief", {})
-    pack = state.get("interview_pack", {})
-    roadmap = state.get("roadmap", {})
-    review = state.get("review", {})
-
-    lines = [
-        "# Global Continuous Improvement Leader — Executive Prep Playbook",
-        "",
-        f"**Model:** `{GROQ_MODEL}` (Groq)  ",
-        f"**Target Archetype:** {brief.get('target_archetype', 'N/A')}  ",
-        f"**Executive Bar Review Score:** {review.get('score', 'N/A')}/10 ({review.get('verdict', 'N/A')})",
-        "",
-        "## 1. Candidate & Role Profile",
-        f"- **Industry:** {profile.get('industry')}",
-        f"- **Scale:** {profile.get('company_scale')}",
-        f"- **CI Maturity:** {profile.get('ci_maturity')}",
-        f"- **Background:** {profile.get('candidate_background')}",
-        f"- **Mandate:** {profile.get('primary_mandate')}",
-        "",
-        "## 2. Executive Calibration Brief",
-        "**Top Pain Points:**",
-        *[f"- {p}" for p in brief.get("top_pain_points", [])],
-        "",
-        "**North Star KPIs:**",
-        *[f"- {k}" for k in brief.get("north_star_kpis", [])],
-        "",
-        "**Key Stakeholders:**",
-        *[f"- {s}" for s in brief.get("key_stakeholders", [])],
-        "",
-    ]
-
-    if pack.get("questions"):
-        lines.append("## 3. Executive Interview Questions & STAR Responses")
-        for idx, qa in enumerate(pack["questions"], 1):
-            lines.extend(
-                [
-                    f"### Q{idx}. [{qa.get('category')}] {qa.get('question')}",
-                    f"**Why They Ask:** {qa.get('why_they_ask')}",
-                    "",
-                    f"**Model STAR Response:**\n{qa.get('star_response')}",
-                    "",
-                    f"**Pro Tip:** {qa.get('pro_tip')}",
-                    "",
-                    f"**Likely Follow-Up Probe:** {qa.get('follow_up_probe')}",
-                    "",
-                ]
-            )
-
-    if roadmap.get("phases"):
-        lines.append("## 4. 30-60-90 Day Transformation Blueprint")
-        lines.append(f"**Executive Thesis:** {roadmap.get('executive_summary', '')}\n")
-        for phase in roadmap["phases"]:
-            lines.extend(
-                [
-                    f"### {phase.get('phase_name')} — *{phase.get('theme')}*",
-                    "**Objectives:**",
-                    *[f"- {o}" for o in phase.get("objectives", [])],
-                    "**Key Actions:**",
-                    *[f"- {a}" for a in phase.get("key_actions", [])],
-                    f"**Stakeholder Cadence:** {phase.get('stakeholder_cadence')}",
-                    "**Deliverables:**",
-                    *[f"- {d}" for d in phase.get("deliverables", [])],
-                    "**Success KPIs:**",
-                    *[f"- {k}" for k in phase.get("success_kpis", [])],
-                    "",
-                ]
-            )
-        lines.append("**Key Risk Mitigations:**")
-        lines.extend([f"- {r}" for r in roadmap.get("risk_mitigations", [])])
-
-    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -239,6 +164,15 @@ with st.sidebar:
         "30-60-90 Day Blueprint Only": "plan_only",
     }
 
+    st.divider()
+    st.subheader("✉️ Email Delivery")
+    recipient_email = st.text_input(
+        "Your Email Address",
+        placeholder="you@gmail.com",
+        help="When provided, the Email Dispatcher Agent sends the full playbook to this address after the run.",
+    )
+    send_email = st.checkbox("Send playbook to my email on run", value=True)
+
     run_btn = st.button("🚀 Run Multi-Agent Studio", type="primary", use_container_width=True)
 
 # ---------------------------------------------------------------------------
@@ -266,10 +200,13 @@ if run_btn:
             "api_key": effective_key,
             "profile": profile,
             "mode": mode_map[mode_label],
+            "recipient_email": recipient_email.strip(),
+            "send_email": bool(send_email and recipient_email.strip()),
             "brief": {},
             "interview_pack": {},
             "roadmap": {},
             "review": {},
+            "email_status": {},
             "revision_round": 0,
             "trace_log": [],
         }
@@ -304,7 +241,13 @@ else:
     pack = res.get("interview_pack", {})
     roadmap = res.get("roadmap", {})
     review = res.get("review", {})
+    email_status = res.get("email_status", {})
     traces = res.get("trace_log", [])
+
+    if email_status.get("sent"):
+        st.success(f"✉️ {email_status.get('message')} ({email_status.get('channel')})")
+    elif email_status.get("channel") not in (None, "skipped"):
+        st.warning(f"✉️ {email_status.get('message')}")
 
     tab1, tab2, tab3, tab4, tab5 = st.tabs(
         [
@@ -457,7 +400,7 @@ else:
     # --- TAB 5: Export & Architecture ---
     with tab5:
         st.subheader("📥 Download Complete Prep Playbook")
-        md_doc = build_markdown_export(res)
+        md_doc = build_playbook_markdown(res)
         st.download_button(
             label="⬇️ Download Playbook (.md)",
             data=md_doc,
@@ -483,6 +426,9 @@ else:
               ▼
             [3. Maker-Checker Quality Gate] ──(score < 8, round < 1)──► Loop back to [2] with Critique
               │ (PASS / max rounds)
+              ▼
+            [4. Email Dispatcher Agent]     ──► Sends Playbook via Gmail MCP (HTTPS) or Gmail SMTP
+              │
               ▼
             END  (+ On-Demand Interactive Mock C-Suite Panelist)
             ```

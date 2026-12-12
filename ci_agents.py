@@ -18,12 +18,16 @@ Architecture (Hybrid Multi-Agent Pattern):
 
 from __future__ import annotations
 
+import html
 import operator
 import os
+import smtplib
 import time
 from concurrent.futures import ThreadPoolExecutor
+from email.message import EmailMessage
 from typing import Annotated, Any, Literal
 
+import requests
 from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_groq import ChatGroq
@@ -37,21 +41,26 @@ GROQ_MODEL = "openai/gpt-oss-120b"
 MAX_REVISIONS = 1
 
 
-def resolve_groq_api_key(explicit_key: str | None = None) -> str:
-    """Resolve GROQ_API_KEY from explicit arg, env var, or Streamlit secrets."""
-    if explicit_key and explicit_key.strip():
-        return explicit_key.strip()
-    env_key = os.getenv("GROQ_API_KEY", "").strip()
-    if env_key:
-        return env_key
+def resolve_secret(name: str, explicit_value: str | None = None) -> str:
+    """Resolve a secret from explicit arg, environment variable, or Streamlit secrets."""
+    if explicit_value and explicit_value.strip():
+        return explicit_value.strip()
+    env_val = os.getenv(name, "").strip()
+    if env_val:
+        return env_val
     try:
         import streamlit as st
 
-        if "GROQ_API_KEY" in st.secrets:
-            return str(st.secrets["GROQ_API_KEY"]).strip()
+        if name in st.secrets:
+            return str(st.secrets[name]).strip()
     except Exception:
         pass
     return ""
+
+
+def resolve_groq_api_key(explicit_key: str | None = None) -> str:
+    """Resolve GROQ_API_KEY from explicit arg, env var, or Streamlit secrets."""
+    return resolve_secret("GROQ_API_KEY", explicit_key)
 
 
 def get_groq_llm(
@@ -184,10 +193,13 @@ class CIPrepState(TypedDict):
     api_key: str
     profile: dict[str, Any]
     mode: Literal["full", "interview_only", "plan_only"]
+    recipient_email: str
+    send_email: bool
     brief: dict[str, Any]
     interview_pack: dict[str, Any]
     roadmap: dict[str, Any]
     review: dict[str, Any]
+    email_status: dict[str, Any]
     revision_round: int
     trace_log: Annotated[list[dict[str, Any]], operator.add]
 
@@ -464,12 +476,212 @@ def route_after_checker(state: CIPrepState) -> str:
     return "done"
 
 
+def build_playbook_markdown(state: dict[str, Any]) -> str:
+    """Compile all generated outputs into a clean Markdown playbook."""
+    profile = state.get("profile", {})
+    brief = state.get("brief", {})
+    pack = state.get("interview_pack", {})
+    roadmap = state.get("roadmap", {})
+    review = state.get("review", {})
+
+    lines = [
+        "# Global Continuous Improvement Leader — Executive Prep Playbook",
+        "",
+        f"**Model:** `{GROQ_MODEL}` (Groq)  ",
+        f"**Target Archetype:** {brief.get('target_archetype', 'N/A')}  ",
+        f"**Executive Bar Review Score:** {review.get('score', 'N/A')}/10 ({review.get('verdict', 'N/A')})",
+        "",
+        "## 1. Candidate & Role Profile",
+        f"- **Industry:** {profile.get('industry')}",
+        f"- **Scale:** {profile.get('company_scale')}",
+        f"- **CI Maturity:** {profile.get('ci_maturity')}",
+        f"- **Background:** {profile.get('candidate_background')}",
+        f"- **Mandate:** {profile.get('primary_mandate')}",
+        "",
+        "## 2. Executive Calibration Brief",
+        "**Top Pain Points:**",
+        *[f"- {p}" for p in brief.get("top_pain_points", [])],
+        "",
+        "**North Star KPIs:**",
+        *[f"- {k}" for k in brief.get("north_star_kpis", [])],
+        "",
+        "**Key Stakeholders:**",
+        *[f"- {s}" for s in brief.get("key_stakeholders", [])],
+        "",
+    ]
+
+    if pack.get("questions"):
+        lines.append("## 3. Executive Interview Questions & STAR Responses")
+        for idx, qa in enumerate(pack["questions"], 1):
+            lines.extend(
+                [
+                    f"### Q{idx}. [{qa.get('category')}] {qa.get('question')}",
+                    f"**Why They Ask:** {qa.get('why_they_ask')}",
+                    "",
+                    f"**Model STAR Response:**\n{qa.get('star_response')}",
+                    "",
+                    f"**Pro Tip:** {qa.get('pro_tip')}",
+                    "",
+                    f"**Likely Follow-Up Probe:** {qa.get('follow_up_probe')}",
+                    "",
+                ]
+            )
+
+    if roadmap.get("phases"):
+        lines.append("## 4. 30-60-90 Day Transformation Blueprint")
+        lines.append(f"**Executive Thesis:** {roadmap.get('executive_summary', '')}\n")
+        for phase in roadmap["phases"]:
+            lines.extend(
+                [
+                    f"### {phase.get('phase_name')} — *{phase.get('theme')}*",
+                    "**Objectives:**",
+                    *[f"- {o}" for o in phase.get("objectives", [])],
+                    "**Key Actions:**",
+                    *[f"- {a}" for a in phase.get("key_actions", [])],
+                    f"**Stakeholder Cadence:** {phase.get('stakeholder_cadence')}",
+                    "**Deliverables:**",
+                    *[f"- {d}" for d in phase.get("deliverables", [])],
+                    "**Success KPIs:**",
+                    *[f"- {k}" for k in phase.get("success_kpis", [])],
+                    "",
+                ]
+            )
+        lines.append("**Key Risk Mitigations:**")
+        lines.extend([f"- {r}" for r in roadmap.get("risk_mitigations", [])])
+
+    return "\n".join(lines)
+
+
+def send_playbook_email(recipient_email: str, state: dict[str, Any]) -> dict[str, Any]:
+    """Send the generated CI Leader playbook via Remote Gmail MCP or Gmail SMTP."""
+    recipient = (recipient_email or "").strip()
+    if not recipient or "@" not in recipient:
+        return {
+            "sent": False,
+            "channel": "none",
+            "message": "No valid recipient email address provided.",
+        }
+
+    archetype = state.get("brief", {}).get("target_archetype", "Global CI Leader")
+    subject = f"Global CI Leader Prep Playbook — {archetype}"
+    body_md = build_playbook_markdown(state)
+    body_html = (
+        "<html><body style='font-family: Arial, sans-serif; line-height: 1.5; color: #1e293b;'>"
+        f"<pre style='white-space: pre-wrap; font-family: Arial, sans-serif;'>{html.escape(body_md)}</pre>"
+        "</body></html>"
+    )
+
+    # 1. Try Remote Gmail MCP / HTTPS Bridge if configured
+    mcp_url = resolve_secret("GMAIL_MCP_URL")
+    if mcp_url:
+        mcp_token = resolve_secret("GMAIL_MCP_TOKEN")
+        headers = {"Content-Type": "application/json"}
+        if mcp_token:
+            headers["Authorization"] = f"Bearer {mcp_token}"
+        payload = {
+            "tool": "gmail_send",
+            "arguments": {
+                "to": recipient,
+                "subject": subject,
+                "body": body_md,
+                "html": body_html,
+            },
+        }
+        try:
+            resp = requests.post(mcp_url, json=payload, headers=headers, timeout=20)
+            if 200 <= resp.status_code < 300:
+                return {
+                    "sent": True,
+                    "channel": "Gmail MCP (HTTPS)",
+                    "message": f"Playbook sent to {recipient} via Gmail MCP.",
+                }
+            mcp_err = f"HTTP {resp.status_code}: {resp.text[:200]}"
+        except Exception as exc:
+            mcp_err = str(exc)
+    else:
+        mcp_err = ""
+
+    # 2. Fallback / Direct Gmail SMTP (works on Streamlit Cloud & locally)
+    gmail_sender = resolve_secret("GMAIL_SENDER")
+    gmail_app_password = resolve_secret("GMAIL_APP_PASSWORD")
+    if gmail_sender and gmail_app_password:
+        try:
+            msg = EmailMessage()
+            msg["Subject"] = subject
+            msg["From"] = gmail_sender
+            msg["To"] = recipient
+            msg.set_content(body_md)
+            msg.add_alternative(body_html, subtype="html")
+            with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as server:
+                server.login(gmail_sender, gmail_app_password)
+                server.send_message(msg)
+            return {
+                "sent": True,
+                "channel": "Gmail SMTP",
+                "message": f"Playbook sent to {recipient} from {gmail_sender}.",
+            }
+        except Exception as exc:
+            return {
+                "sent": False,
+                "channel": "Gmail SMTP",
+                "message": f"Gmail SMTP delivery failed: {exc}",
+            }
+
+    detail = f" (MCP error: {mcp_err})" if mcp_err else ""
+    return {
+        "sent": False,
+        "channel": "unconfigured",
+        "message": (
+            f"Email not sent to {recipient}: configure GMAIL_SENDER + GMAIL_APP_PASSWORD "
+            f"(or GMAIL_MCP_URL) in .streamlit/secrets.toml / Streamlit Cloud Secrets.{detail}"
+        ),
+    }
+
+
+def email_dispatcher_node(state: CIPrepState) -> dict[str, Any]:
+    """Email Dispatcher Agent: sends the approved playbook to the user's email."""
+    t0 = time.perf_counter()
+    if not state.get("send_email") or not state.get("recipient_email", "").strip():
+        return {
+            "email_status": {
+                "sent": False,
+                "channel": "skipped",
+                "message": "Email delivery not requested.",
+            },
+            "trace_log": [
+                {
+                    "agent": "Email Dispatcher",
+                    "pattern": "Delivery Specialist",
+                    "duration_s": round(time.perf_counter() - t0, 2),
+                    "status": "Skipped",
+                    "summary": "No recipient email requested.",
+                }
+            ],
+        }
+
+    status = send_playbook_email(state.get("recipient_email", ""), state)
+    elapsed = round(time.perf_counter() - t0, 2)
+    return {
+        "email_status": status,
+        "trace_log": [
+            {
+                "agent": "Email Dispatcher",
+                "pattern": f"Delivery Specialist ({status.get('channel')})",
+                "duration_s": elapsed,
+                "status": "Sent" if status.get("sent") else "Not Sent",
+                "summary": status.get("message", ""),
+            }
+        ],
+    }
+
+
 def build_ci_graph():
     """Compile the Hybrid Multi-Agent LangGraph."""
     builder = StateGraph(CIPrepState)
     builder.add_node("orchestrator", orchestrator_node)
     builder.add_node("specialists", parallel_specialists_node)
     builder.add_node("checker", checker_node)
+    builder.add_node("email_dispatcher", email_dispatcher_node)
 
     builder.add_edge(START, "orchestrator")
     builder.add_edge("orchestrator", "specialists")
@@ -477,8 +689,9 @@ def build_ci_graph():
     builder.add_conditional_edges(
         "checker",
         route_after_checker,
-        {"revise": "specialists", "done": END},
+        {"revise": "specialists", "done": "email_dispatcher"},
     )
+    builder.add_edge("email_dispatcher", END)
     return builder.compile()
 
 
