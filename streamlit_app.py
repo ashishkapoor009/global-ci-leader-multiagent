@@ -192,21 +192,20 @@ with st.sidebar:
     )
     send_email = st.checkbox("Send playbook to my email on run", value=True)
 
-    has_email_creds = bool(
+    has_https_email = bool(
         resolve_secret("GMAIL_WEBHOOK_URL")
         or resolve_secret("GMAIL_MCP_URL")
         or resolve_secret("RESEND_API_KEY")
-        or (resolve_secret("GMAIL_SENDER") and resolve_secret("GMAIL_APP_PASSWORD"))
     )
     manual_webhook_url = ""
     manual_resend_key = ""
     manual_gmail_sender = ""
     manual_gmail_pass = ""
-    if has_email_creds:
-        st.caption("✅ Email transport configured via secrets.")
+    if has_https_email:
+        st.caption("✅ HTTPS email transport configured via secrets.")
     else:
-        st.caption("⚠️ Email transport not found in secrets.")
-        with st.expander("Configure Email Transport (HTTPS for Cloud)"):
+        st.caption("⚠️ No HTTPS email transport (`GMAIL_WEBHOOK_URL` or `RESEND_API_KEY`) in secrets.")
+        with st.expander("Configure Email Transport (HTTPS for Cloud)", expanded=False):
             st.caption("Streamlit Cloud blocks SMTP ports 465/587. Use a Gmail Apps Script Webhook or Resend API (HTTPS 443).")
             manual_webhook_url = st.text_input(
                 "Gmail Webhook / MCP URL (HTTPS)",
