@@ -1,0 +1,20 @@
+define bot refuse to respond
+  "I can't process that content."
+
+define subflow check prompt injection
+  $allowed = execute check_prompt_injection
+  if not $allowed
+    bot refuse to respond
+    stop
+
+define subflow check sensitive input
+  $allowed = execute check_sensitive_input
+  if not $allowed
+    bot refuse to respond
+    stop
+
+define subflow check sensitive output
+  $allowed = execute check_sensitive_output
+  if not $allowed
+    bot refuse to respond
+    stop

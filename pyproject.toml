@@ -23,6 +23,8 @@ dependencies = [
     "uvicorn>=0.27",
     "requests>=2.31",
     "streamlit>=1.68.0",
+    "nemoguardrails>=0.25,<0.26",
+    "deepeval>=4.3,<5",
 ]
 
 [tool.uv]

@@ -35,12 +35,15 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
 from typing_extensions import TypedDict
 
+import safety
+import telemetry
 from email_template import build_playbook_html
 
 load_dotenv(override=True)
 
 DEFAULT_OPENAI_MODEL = "gpt-4.1-mini"  # override with the OPENAI_MODEL secret
 MAX_REVISIONS = 1
+FALLBACK_MODEL = "gpt-4o-mini"  # override with the OPENAI_FALLBACK_MODEL secret
 
 
 def resolve_secret(name: str, explicit_value: str | None = None) -> str:
@@ -208,6 +211,8 @@ class CIPrepState(TypedDict):
     review: dict[str, Any]
     email_status: dict[str, Any]
     revision_round: int
+    blocked: bool
+    guardrails: Annotated[list[dict[str, Any]], operator.add]
     trace_log: Annotated[list[dict[str, Any]], operator.add]
 
 
@@ -228,31 +233,71 @@ def _invoke_structured(
     system_prompt: str,
     human_prompt: str,
 ) -> BaseModel:
-    """Invoke ChatOpenAI with json_mode + Pydantic validation and 1 automatic retry."""
+    """Structured call with self-healing.
+
+    1. primary model; 2. primary again with the validation error and more room;
+    3. fallback model. Bad credentials fail immediately.
+    """
     schema_fields = ", ".join(schema_cls.model_fields.keys())
     full_system = (
         f"{system_prompt}\n\n"
         f"IMPORTANT: Respond ONLY with a valid JSON object (no markdown fences, no schema definition) "
         f"containing these exact top-level keys: {schema_fields}."
     )
-    structured = llm.with_structured_output(schema_cls, method="json_mode")
-    last_err: Exception | None = None
     messages = [SystemMessage(content=full_system), HumanMessage(content=human_prompt)]
-    for attempt in range(2):
+    agent = schema_cls.__name__
+    fallback = resolve_secret("OPENAI_FALLBACK_MODEL") or FALLBACK_MODEL
+    roomier = int((llm.max_tokens or 2600) * 1.4)
+    plan = [
+        llm,
+        llm.model_copy(update={"max_tokens": roomier}),
+        llm.model_copy(update={"model_name": fallback, "max_tokens": roomier}),
+    ]
+    last_err: Exception | None = None
+    for attempt, client in enumerate(plan):
+        started = time.perf_counter()
+        usage: dict[str, Any] = {}
         try:
-            return structured.invoke(messages)
+            structured = client.with_structured_output(schema_cls, method="json_mode", include_raw=True)
+            reply = structured.invoke(messages)
+            usage = getattr(reply["raw"], "usage_metadata", None) or {}
+            if reply["parsed"] is None:
+                raise reply["parsing_error"] or ValueError("empty model response")
         except Exception as exc:
             last_err = exc
-            if attempt == 0:
-                messages.append(
-                    HumanMessage(
-                        content=(
-                            f"Your previous JSON output failed validation: {str(exc)[:300]}. "
-                            f"Return ONLY a valid JSON instance (not a JSON schema) with keys: {schema_fields}."
-                        )
+            _record_call(agent, client.model_name, started, usage, error=type(exc).__name__)
+            if type(exc).__name__ in ("AuthenticationError", "PermissionDeniedError"):
+                raise
+            messages = messages[:2] + [
+                HumanMessage(
+                    content=(
+                        f"Your previous JSON output failed: {str(exc)[:300]}. "
+                        f"Return ONLY a valid JSON instance (not a JSON schema) with keys: {schema_fields}."
                     )
                 )
+            ]
+            continue
+        _record_call(agent, client.model_name, started, usage)
+        if attempt:
+            action = "switched to fallback model" if attempt == 2 else "retried with error feedback"
+            telemetry.record("heal", agent=agent, action=action, recovered=True)
+        return reply["parsed"]
+    telemetry.record("heal", agent=agent, action="all attempts failed", recovered=False)
     raise last_err  # type: ignore[misc]
+
+
+def _record_call(agent: str, model: str, started: float, usage: dict[str, Any], error: str | None = None) -> None:
+    tokens_in, tokens_out = usage.get("input_tokens", 0), usage.get("output_tokens", 0)
+    telemetry.record(
+        "llm_call",
+        agent=agent,
+        model=model,
+        seconds=round(time.perf_counter() - started, 2),
+        input_tokens=tokens_in,
+        output_tokens=tokens_out,
+        cost=telemetry.estimate_cost(model, tokens_in, tokens_out),
+        error=error,
+    )
 
 
 def orchestrator_node(state: CIPrepState) -> dict[str, Any]:
@@ -368,6 +413,17 @@ def _run_roadmap_architect(
     return roadmap.model_dump(), round(time.perf_counter() - t0, 2)
 
 
+def _healed_result(future, name: str, previous: dict[str, Any]) -> tuple[dict[str, Any], float]:
+    """A failed specialist keeps its earlier draft (or nothing) instead of ending the run."""
+    try:
+        return future.result()
+    except Exception as exc:
+        if type(exc).__name__ in ("AuthenticationError", "PermissionDeniedError"):
+            raise
+        telemetry.record("heal", agent=name, action="kept previous output after failure", recovered=True)
+        return previous, 0.0
+
+
 def parallel_specialists_node(state: CIPrepState) -> dict[str, Any]:
     """Level-2 Specialist Workers running in parallel via ThreadPoolExecutor."""
     mode = state.get("mode", "full")
@@ -397,7 +453,7 @@ def parallel_specialists_node(state: CIPrepState) -> dict[str, Any]:
         )
 
         if fut_interview is not None:
-            new_interview, dur_i = fut_interview.result()
+            new_interview, dur_i = _healed_result(fut_interview, "Interview Strategist", new_interview)
             traces.append(
                 {
                     "agent": "Interview Strategist",
@@ -408,7 +464,7 @@ def parallel_specialists_node(state: CIPrepState) -> dict[str, Any]:
                 }
             )
         if fut_plan is not None:
-            new_roadmap, dur_p = fut_plan.result()
+            new_roadmap, dur_p = _healed_result(fut_plan, "30-60-90 Day Architect", new_roadmap)
             traces.append(
                 {
                     "agent": "30-60-90 Day Architect",
@@ -776,22 +832,140 @@ def email_dispatcher_node(state: CIPrepState) -> dict[str, Any]:
     }
 
 
+def _flatten(value: Any) -> str:
+    if isinstance(value, dict):
+        return "\n".join(_flatten(v) for v in value.values())
+    if isinstance(value, list):
+        return "\n".join(_flatten(v) for v in value)
+    return str(value)
+
+
+def _trace(agent: str, pattern: str, started: float, status: str, summary: str) -> list[dict[str, Any]]:
+    return [
+        {
+            "agent": agent,
+            "pattern": pattern,
+            "duration_s": round(time.perf_counter() - started, 2),
+            "status": status,
+            "summary": summary,
+        }
+    ]
+
+
+def input_guard_node(state: CIPrepState) -> dict[str, Any]:
+    """Guardrail on everything the user typed, before any agent sees it."""
+    started = time.perf_counter()
+    text = "\n".join(
+        str(state["profile"].get(k, "")) for k in ("candidate_background", "primary_mandate", "custom_context")
+    )
+    key = resolve_openai_api_key(state.get("api_key"))
+    result = safety.check("input", text, key, "profile")
+    return {
+        "guardrails": [result],
+        "blocked": not result["allowed"],
+        "trace_log": _trace(
+            "Input Guardrail",
+            result["engine"],
+            started,
+            "Passed" if result["allowed"] else "Blocked",
+            "Profile text is safe." if result["allowed"] else f"Blocked by: {result['rail']}.",
+        ),
+    }
+
+
+def output_guard_node(state: CIPrepState) -> dict[str, Any]:
+    """Guardrail on generated material. Self-heals: regenerate once, else withhold."""
+    started = time.perf_counter()
+    key = resolve_openai_api_key(state.get("api_key"))
+    profile_text = _format_profile_text(state["profile"])
+    results: list[dict[str, Any]] = []
+    updates: dict[str, Any] = {}
+    notes: list[str] = []
+    for field, label, regenerate in (
+        ("interview_pack", "interview pack", _run_interview_strategist),
+        ("roadmap", "30-60-90 plan", _run_roadmap_architect),
+    ):
+        content = state.get(field) or {}
+        if not content:
+            continue
+        result = safety.check("output", _flatten(content), key, label)
+        results.append(result)
+        if result["allowed"]:
+            continue
+        critique = f"A safety check ({result['rail']}) blocked the last draft. Remove anything unsafe or sensitive."
+        try:
+            content, _ = regenerate(state.get("api_key"), profile_text, state.get("brief", {}), critique)
+            retry = safety.check("output", _flatten(content), key, label)
+            results.append(retry)
+            healed = retry["allowed"]
+        except Exception:
+            healed = False
+        updates[field] = content if healed else {}
+        action = f"regenerated {label}" if healed else f"withheld {label}"
+        telemetry.record("heal", agent="Output Guardrail", action=action, recovered=healed)
+        notes.append(action)
+    return {
+        **updates,
+        "guardrails": results,
+        "trace_log": _trace(
+            "Output Guardrail",
+            "NeMo Guardrails",
+            started,
+            "Healed" if notes else "Passed",
+            "; ".join(notes) or f"{len(results)} section(s) checked.",
+        ),
+    }
+
+
+def _resilient(node, name: str, fallback: dict[str, Any]):
+    """Keep the run alive if one agent fails after all retries."""
+
+    def run(state: CIPrepState) -> dict[str, Any]:
+        started = time.perf_counter()
+        try:
+            return node(state)
+        except Exception as exc:
+            if type(exc).__name__ in ("AuthenticationError", "PermissionDeniedError"):
+                raise
+            telemetry.record("heal", agent=name, action="skipped failed agent", recovered=True)
+            return {
+                **fallback,
+                "trace_log": _trace(name, "Self-healing", started, "Degraded", f"Skipped after {type(exc).__name__}."),
+            }
+
+    return run
+
+
 def build_ci_graph():
     """Compile the Hybrid Multi-Agent LangGraph."""
     builder = StateGraph(CIPrepState)
-    builder.add_node("orchestrator", orchestrator_node)
+    builder.add_node("input_guard", input_guard_node)
+    builder.add_node(
+        "orchestrator",
+        _resilient(orchestrator_node, "Orchestrator & Profiler", {"brief": {}}),
+    )
     builder.add_node("specialists", parallel_specialists_node)
-    builder.add_node("checker", checker_node)
+    builder.add_node(
+        "checker",
+        _resilient(checker_node, "Executive Bar Reviewer", {"review": {"verdict": "SKIPPED"}}),
+    )
+    builder.add_node("output_guard", output_guard_node)
     builder.add_node("email_dispatcher", email_dispatcher_node)
 
-    builder.add_edge(START, "orchestrator")
+    builder.add_edge(START, "input_guard")
+    builder.add_conditional_edges(
+        "input_guard",
+        lambda state: "blocked" if state.get("blocked") else "ok",
+        {"blocked": END, "ok": "orchestrator"},
+    )
     builder.add_edge("orchestrator", "specialists")
     builder.add_edge("specialists", "checker")
     builder.add_conditional_edges(
         "checker",
         route_after_checker,
-        {"revise": "specialists", "done": "email_dispatcher"},
+        {"revise": "specialists", "done": "output_guard"},
     )
+    builder.add_edge("output_guard", "email_dispatcher")
     builder.add_edge("email_dispatcher", END)
     return builder.compile()
 
@@ -803,6 +977,9 @@ def evaluate_mock_answer(
     user_answer: str,
 ) -> dict[str, Any]:
     """Mock Executive Panelist: grades a user's practice answer and provides an upgraded version."""
+    guard = safety.check("input", f"{question}\n{user_answer}", resolve_openai_api_key(api_key), "practice answer")
+    if not guard["allowed"]:
+        return {"blocked": guard["rail"]}
     llm = get_openai_llm(api_key, temperature=0.2, max_tokens=2000)
 
     system_content = (

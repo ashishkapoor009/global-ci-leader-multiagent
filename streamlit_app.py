@@ -12,7 +12,7 @@ import streamlit as st
 
 import ci_agents
 
-if not hasattr(ci_agents, "OPENAI_MODEL"):  # stale module after a hot reload
+if not hasattr(ci_agents, "input_guard_node"):  # stale module after a hot reload
     importlib.reload(ci_agents)
 
 from ci_agents import (
@@ -37,6 +37,9 @@ if "webhook_url_override" not in inspect.signature(send_playbook_email).paramete
         resolve_secret,
         send_playbook_email,
     )
+
+from dashboard_ui import render_observability_tab, render_quality_tab
+from quality_evals import evaluate_playbook
 
 st.set_page_config(
     page_title="Global CI Leader — Multi-Agent Prep Studio",
@@ -227,6 +230,12 @@ with st.sidebar:
                 help="Works locally; blocked by Streamlit Cloud outbound SMTP firewall.",
             )
 
+    auto_eval = st.checkbox(
+        "Run DeepEval after each run",
+        value=True,
+        help="Scores the playbook automatically. Adds about a minute and some OpenAI cost.",
+    )
+
     run_btn = st.button("🚀 Run Multi-Agent Studio", type="primary", use_container_width=True)
 
 # ---------------------------------------------------------------------------
@@ -236,6 +245,17 @@ if "ci_result" not in st.session_state:
     st.session_state.ci_result = None
 if "mock_eval" not in st.session_state:
     st.session_state.mock_eval = None
+if "quality" not in st.session_state:
+    st.session_state.quality = None
+
+
+def run_evaluations(result: dict, api_key: str) -> None:
+    try:
+        st.session_state.quality = evaluate_playbook(result, api_key)
+    except Exception as exc:
+        st.session_state.quality = None
+        st.warning(f"Evaluations could not run ({type(exc).__name__}). The playbook is unaffected.")
+
 
 if run_btn:
     effective_key = resolve_openai_api_key(manual_key)
@@ -267,6 +287,8 @@ if run_btn:
             "email_status": {},
             "revision_round": 0,
             "trace_log": [],
+            "blocked": False,
+            "guardrails": [],
         }
         with st.status("Running Multi-Agent LangGraph Pipeline on OpenAI...", expanded=True) as status:
             st.write("1️⃣ **Orchestrator** calibrating executive profile & KPIs...")
@@ -277,23 +299,36 @@ if run_btn:
 
         st.session_state.ci_result = result
         st.session_state.mock_eval = None
+        st.session_state.quality = None
+        if auto_eval and not result.get("blocked"):
+            with st.spinner("Running automated DeepEval scoring..."):
+                run_evaluations(result, effective_key)
 
 # ---------------------------------------------------------------------------
 # Display Results
 # ---------------------------------------------------------------------------
 res = st.session_state.ci_result
 
-if res is None:
-    st.info(
-        "👈 Configure your **Global CI Leader** profile in the sidebar and click **Run Multi-Agent Studio** "
-        "to generate your tailored Interview Q&A, 30-60-90 Day Transformation Plan, and Executive Bar Review."
-    )
-    with st.expander("🏗️ Why Multi-Agent Architecture? (Click to view design benefits)", expanded=True):
-        c1, c2, c3, c4 = st.columns(4)
-        c1.markdown("**1. Orchestrator / Router**\nDiagnoses industry maturity & produces a shared Calibration Brief.")
-        c2.markdown("**2. Parallel Specialists**\nInterview Strategist & 30-60-90 Architect run concurrently (~2x faster).")
-        c3.markdown("**3. Maker-Checker Loop**\nExecutive Bar Reviewer scores rigor (1–10) and triggers refinement if < 8.")
-        c4.markdown("**4. Mock C-Suite Panelist**\nGrades your live practice answers & upgrades them to 10/10 STAR.")
+if res is None or res.get("blocked"):
+    start_tab, quality_tab, observe_tab = st.tabs(["🚀 Studio", "🛡️ Guardrails & Evals", "📈 Observability"])
+    with start_tab:
+        if res:
+            blocked_by = ", ".join(g["rail"] for g in res["guardrails"] if not g["allowed"])
+            st.error(f"⛔ The safety guardrail stopped this run ({blocked_by}). Edit your profile text and run again.")
+        st.info(
+            "👈 Configure your **Global CI Leader** profile in the sidebar and click **Run Multi-Agent Studio** "
+            "to generate your tailored Interview Q&A, 30-60-90 Day Transformation Plan, and Executive Bar Review."
+        )
+        with st.expander("🏗️ Why Multi-Agent Architecture? (Click to view design benefits)", expanded=True):
+            c1, c2, c3, c4 = st.columns(4)
+            c1.markdown("**1. Orchestrator / Router**\nDiagnoses industry maturity & produces a shared Calibration Brief.")
+            c2.markdown("**2. Parallel Specialists**\nInterview Strategist & 30-60-90 Architect run concurrently (~2x faster).")
+            c3.markdown("**3. Maker-Checker Loop**\nExecutive Bar Reviewer scores rigor (1–10) and triggers refinement if < 8.")
+            c4.markdown("**4. Mock C-Suite Panelist**\nGrades your live practice answers & upgrades them to 10/10 STAR.")
+    with quality_tab:
+        render_quality_tab(res, None)
+    with observe_tab:
+        render_observability_tab()
 else:
     brief = res.get("brief", {})
     pack = res.get("interview_pack", {})
@@ -307,13 +342,15 @@ else:
     elif email_status.get("channel") not in (None, "skipped"):
         st.warning(f"✉️ {email_status.get('message')}")
 
-    tab1, tab2, tab3, tab4, tab5 = st.tabs(
+    tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs(
         [
             "🧭 Executive Brief & Trace",
             "🎤 Interview Questions & STAR",
             "📅 30-60-90 Day Blueprint",
             "🧪 Mock Executive Panelist",
             "📥 Export & Architecture",
+            "🛡️ Guardrails & Evals",
+            "📈 Observability",
         ]
     )
 
@@ -359,7 +396,7 @@ else:
     with tab2:
         questions = pack.get("questions", [])
         if not questions:
-            st.info("Interview Strategist was skipped in the current execution mode.")
+            st.info("No interview questions in this run: skipped by the execution mode, or the agent failed or was withheld (see the trace).")
         else:
             categories = ["All"] + sorted({q.get("category", "General") for q in questions})
             chosen_cat = st.selectbox("Filter by Competency Category", categories)
@@ -378,7 +415,7 @@ else:
     with tab3:
         phases = roadmap.get("phases", [])
         if not phases:
-            st.info("30-60-90 Day Architect was skipped in the current execution mode.")
+            st.info("No 30-60-90 plan in this run: skipped by the execution mode, or the agent failed or was withheld (see the trace).")
         else:
             st.success(f"**Executive Thesis:** {roadmap.get('executive_summary', '')}")
             cols = st.columns(len(phases))
@@ -437,7 +474,9 @@ else:
                         effective_key, res["profile"], selected_q, user_draft
                     )
 
-        if st.session_state.mock_eval:
+        if st.session_state.mock_eval and st.session_state.mock_eval.get("blocked"):
+            st.error(f"⛔ Blocked by safety guardrail: {st.session_state.mock_eval['blocked']}.")
+        elif st.session_state.mock_eval:
             ev = st.session_state.mock_eval
             st.metric("Executive Readiness Score", f"{ev.get('score')}/10")
             c1, c2 = st.columns(2)
@@ -491,6 +530,9 @@ else:
             START
               │
               ▼
+            [0. Input Guardrail] (NeMo) ──(blocked)──► END
+              │
+              ▼
             [1. Orchestrator & Profiler]  ──► Produces CalibrationBrief (Pain points, KPIs, Stakeholders)
               │
               ▼
@@ -502,10 +544,23 @@ else:
             [3. Maker-Checker Quality Gate] ──(score < 8, round < 1)──► Loop back to [2] with Critique
               │ (PASS / max rounds)
               ▼
-            [4. Email Dispatcher Agent]     ──► Sends Playbook via Gmail MCP (HTTPS) or Gmail SMTP
+            [4. Output Guardrail] (NeMo) ──(blocked)──► Regenerate once, else withhold
+              │
+              ▼
+            [5. Email Dispatcher Agent]     ──► Sends Playbook via Gmail MCP (HTTPS) or Gmail SMTP
               │
               ▼
             END  (+ On-Demand Interactive Mock C-Suite Panelist)
             ```
             """
         )
+
+    # --- TAB 6 & 7: Quality and observability ---
+    with tab6:
+        render_quality_tab(
+            res,
+            st.session_state.quality,
+            on_evaluate=lambda: run_evaluations(res, resolve_openai_api_key(manual_key)),
+        )
+    with tab7:
+        render_observability_tab()
