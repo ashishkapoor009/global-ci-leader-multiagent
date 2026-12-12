@@ -13,6 +13,8 @@ from ci_agents import (
     build_playbook_markdown,
     evaluate_mock_answer,
     resolve_groq_api_key,
+    resolve_secret,
+    send_playbook_email,
 )
 
 st.set_page_config(
@@ -173,6 +175,24 @@ with st.sidebar:
     )
     send_email = st.checkbox("Send playbook to my email on run", value=True)
 
+    has_email_creds = bool(
+        resolve_secret("GMAIL_MCP_URL")
+        or (resolve_secret("GMAIL_SENDER") and resolve_secret("GMAIL_APP_PASSWORD"))
+    )
+    manual_gmail_sender = ""
+    manual_gmail_pass = ""
+    if has_email_creds:
+        st.caption("✅ Email transport configured via secrets.")
+    else:
+        st.caption("⚠️ `GMAIL_SENDER` / `GMAIL_APP_PASSWORD` not found in secrets.")
+        with st.expander("Configure Gmail Sender (Optional)"):
+            manual_gmail_sender = st.text_input("Sender Gmail", placeholder="yourname@gmail.com")
+            manual_gmail_pass = st.text_input(
+                "16-char Google App Password",
+                type="password",
+                help="Create one at myaccount.google.com/apppasswords (spaces are auto-stripped).",
+            )
+
     run_btn = st.button("🚀 Run Multi-Agent Studio", type="primary", use_container_width=True)
 
 # ---------------------------------------------------------------------------
@@ -202,6 +222,8 @@ if run_btn:
             "mode": mode_map[mode_label],
             "recipient_email": recipient_email.strip(),
             "send_email": bool(send_email and recipient_email.strip()),
+            "gmail_sender": manual_gmail_sender.strip(),
+            "gmail_app_password": manual_gmail_pass.strip(),
             "brief": {},
             "interview_pack": {},
             "roadmap": {},
@@ -399,15 +421,30 @@ else:
 
     # --- TAB 5: Export & Architecture ---
     with tab5:
-        st.subheader("📥 Download Complete Prep Playbook")
+        st.subheader("📥 Download or Email Complete Prep Playbook")
         md_doc = build_playbook_markdown(res)
-        st.download_button(
-            label="⬇️ Download Playbook (.md)",
-            data=md_doc,
-            file_name="global_ci_leader_prep_playbook.md",
-            mime="text/markdown",
-            type="primary",
-        )
+        col_dl, col_em = st.columns(2)
+        with col_dl:
+            st.download_button(
+                label="⬇️ Download Playbook (.md)",
+                data=md_doc,
+                file_name="global_ci_leader_prep_playbook.md",
+                mime="text/markdown",
+                type="primary",
+            )
+        with col_em:
+            if st.button("✉️ Send / Resend Playbook to Email"):
+                target_addr = recipient_email.strip() or res.get("recipient_email", "")
+                em_res = send_playbook_email(
+                    target_addr,
+                    res,
+                    gmail_sender_override=manual_gmail_sender.strip(),
+                    gmail_app_password_override=manual_gmail_pass.strip(),
+                )
+                if em_res.get("sent"):
+                    st.success(em_res.get("message"))
+                else:
+                    st.warning(em_res.get("message"))
         st.divider()
         st.subheader("🏗️ Multi-Agent System Architecture")
         st.markdown(

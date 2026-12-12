@@ -195,6 +195,8 @@ class CIPrepState(TypedDict):
     mode: Literal["full", "interview_only", "plan_only"]
     recipient_email: str
     send_email: bool
+    gmail_sender: str
+    gmail_app_password: str
     brief: dict[str, Any]
     interview_pack: dict[str, Any]
     roadmap: dict[str, Any]
@@ -552,7 +554,12 @@ def build_playbook_markdown(state: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def send_playbook_email(recipient_email: str, state: dict[str, Any]) -> dict[str, Any]:
+def send_playbook_email(
+    recipient_email: str,
+    state: dict[str, Any],
+    gmail_sender_override: str | None = None,
+    gmail_app_password_override: str | None = None,
+) -> dict[str, Any]:
     """Send the generated CI Leader playbook via Remote Gmail MCP or Gmail SMTP."""
     recipient = (recipient_email or "").strip()
     if not recipient or "@" not in recipient:
@@ -602,8 +609,8 @@ def send_playbook_email(recipient_email: str, state: dict[str, Any]) -> dict[str
         mcp_err = ""
 
     # 2. Fallback / Direct Gmail SMTP (works on Streamlit Cloud & locally)
-    gmail_sender = resolve_secret("GMAIL_SENDER")
-    gmail_app_password = resolve_secret("GMAIL_APP_PASSWORD")
+    gmail_sender = resolve_secret("GMAIL_SENDER", gmail_sender_override)
+    gmail_app_password = resolve_secret("GMAIL_APP_PASSWORD", gmail_app_password_override).replace(" ", "")
     if gmail_sender and gmail_app_password:
         try:
             msg = EmailMessage()
@@ -659,7 +666,12 @@ def email_dispatcher_node(state: CIPrepState) -> dict[str, Any]:
             ],
         }
 
-    status = send_playbook_email(state.get("recipient_email", ""), state)
+    status = send_playbook_email(
+        state.get("recipient_email", ""),
+        state,
+        gmail_sender_override=state.get("gmail_sender"),
+        gmail_app_password_override=state.get("gmail_app_password"),
+    )
     elapsed = round(time.perf_counter() - t0, 2)
     return {
         "email_status": status,
