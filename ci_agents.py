@@ -198,6 +198,8 @@ class CIPrepState(TypedDict):
     send_email: bool
     gmail_sender: str
     gmail_app_password: str
+    webhook_url: str
+    resend_api_key: str
     brief: dict[str, Any]
     interview_pack: dict[str, Any]
     roadmap: dict[str, Any]
@@ -560,8 +562,10 @@ def send_playbook_email(
     state: dict[str, Any],
     gmail_sender_override: str | None = None,
     gmail_app_password_override: str | None = None,
+    webhook_url_override: str | None = None,
+    resend_api_key_override: str | None = None,
 ) -> dict[str, Any]:
-    """Send the generated CI Leader playbook via Remote Gmail MCP or Gmail SMTP."""
+    """Send the generated CI Leader playbook via HTTPS (Gmail Webhook/MCP, Resend) or Gmail SMTP."""
     recipient = (recipient_email or "").strip()
     if not recipient or "@" not in recipient:
         return {
@@ -579,14 +583,21 @@ def send_playbook_email(
         "</body></html>"
     )
 
-    # 1. Try Remote Gmail MCP / HTTPS Bridge if configured
-    mcp_url = resolve_secret("GMAIL_MCP_URL")
+    # 1. Try HTTPS Gmail Webhook / Remote Gmail MCP (Port 443 — never blocked on Streamlit Cloud)
+    mcp_url = resolve_secret("GMAIL_WEBHOOK_URL", webhook_url_override) or resolve_secret(
+        "GMAIL_MCP_URL", webhook_url_override
+    )
+    https_errors: list[str] = []
     if mcp_url:
         mcp_token = resolve_secret("GMAIL_MCP_TOKEN")
         headers = {"Content-Type": "application/json"}
         if mcp_token:
             headers["Authorization"] = f"Bearer {mcp_token}"
         payload = {
+            "to": recipient,
+            "subject": subject,
+            "body": body_md,
+            "html": body_html,
             "tool": "gmail_send",
             "arguments": {
                 "to": recipient,
@@ -596,20 +607,48 @@ def send_playbook_email(
             },
         }
         try:
-            resp = requests.post(mcp_url, json=payload, headers=headers, timeout=20)
+            resp = requests.post(mcp_url, json=payload, headers=headers, timeout=25)
             if 200 <= resp.status_code < 300:
                 return {
                     "sent": True,
-                    "channel": "Gmail MCP (HTTPS)",
-                    "message": f"Playbook sent to {recipient} via Gmail MCP.",
+                    "channel": "Gmail HTTPS Webhook / MCP",
+                    "message": f"Playbook sent to {recipient} over HTTPS.",
                 }
-            mcp_err = f"HTTP {resp.status_code}: {resp.text[:200]}"
+            https_errors.append(f"Webhook HTTP {resp.status_code}: {resp.text[:180]}")
         except Exception as exc:
-            mcp_err = str(exc)
-    else:
-        mcp_err = ""
+            https_errors.append(f"Webhook: {exc}")
 
-    # 2. Fallback / Direct Gmail SMTP (works on Streamlit Cloud & locally)
+    # 2. Try Resend HTTPS API (Port 443 — works on Streamlit Cloud)
+    resend_key = resolve_secret("RESEND_API_KEY", resend_api_key_override)
+    if resend_key:
+        resend_from = resolve_secret("RESEND_FROM") or "Global CI Studio <onboarding@resend.dev>"
+        try:
+            resp = requests.post(
+                "https://api.resend.com/emails",
+                headers={
+                    "Authorization": f"Bearer {resend_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "from": resend_from,
+                    "to": [recipient],
+                    "subject": subject,
+                    "text": body_md,
+                    "html": body_html,
+                },
+                timeout=20,
+            )
+            if 200 <= resp.status_code < 300:
+                return {
+                    "sent": True,
+                    "channel": "Resend HTTPS API",
+                    "message": f"Playbook sent to {recipient} via Resend HTTPS.",
+                }
+            https_errors.append(f"Resend HTTP {resp.status_code}: {resp.text[:180]}")
+        except Exception as exc:
+            https_errors.append(f"Resend: {exc}")
+
+    # 3. Fallback: Direct Gmail SMTP (works locally; Streamlit Cloud may block outbound ports 465/587)
     gmail_sender = resolve_secret("GMAIL_SENDER", gmail_sender_override)
     gmail_app_password = resolve_secret("GMAIL_APP_PASSWORD", gmail_app_password_override).replace(" ", "")
     if gmail_sender and gmail_app_password:
@@ -623,7 +662,6 @@ def send_playbook_email(
         ctx = ssl.create_default_context()
         smtp_errors: list[str] = []
 
-        # Try port 587 (STARTTLS) first, then port 465 (SSL)
         try:
             with smtplib.SMTP("smtp.gmail.com", 587, timeout=20) as server:
                 server.ehlo()
@@ -655,16 +693,20 @@ def send_playbook_email(
         return {
             "sent": False,
             "channel": "Gmail SMTP",
-            "message": f"Gmail SMTP delivery failed ({' | '.join(smtp_errors)}).",
+            "message": (
+                f"Gmail SMTP blocked/failed ({' | '.join(smtp_errors)}). "
+                "Streamlit Cloud blocks outbound SMTP ports 465/587 — use GMAIL_WEBHOOK_URL "
+                "(Google Apps Script) or RESEND_API_KEY (HTTPS port 443) in Secrets."
+            ),
         }
 
-    detail = f" (MCP error: {mcp_err})" if mcp_err else ""
+    detail = f" ({' | '.join(https_errors)})" if https_errors else ""
     return {
         "sent": False,
         "channel": "unconfigured",
         "message": (
-            f"Email not sent to {recipient}: configure GMAIL_SENDER + GMAIL_APP_PASSWORD "
-            f"(or GMAIL_MCP_URL) in .streamlit/secrets.toml / Streamlit Cloud Secrets.{detail}"
+            f"Email not sent to {recipient}: configure GMAIL_WEBHOOK_URL, RESEND_API_KEY, "
+            f"or GMAIL_SENDER + GMAIL_APP_PASSWORD.{detail}"
         ),
     }
 
@@ -695,6 +737,8 @@ def email_dispatcher_node(state: CIPrepState) -> dict[str, Any]:
         state,
         gmail_sender_override=state.get("gmail_sender"),
         gmail_app_password_override=state.get("gmail_app_password"),
+        webhook_url_override=state.get("webhook_url"),
+        resend_api_key_override=state.get("resend_api_key"),
     )
     elapsed = round(time.perf_counter() - t0, 2)
     return {

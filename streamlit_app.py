@@ -22,7 +22,7 @@ from ci_agents import (
 )
 
 # Ensure hot-reloads on Streamlit Cloud pick up updated ci_agents signatures
-if "gmail_sender_override" not in inspect.signature(send_playbook_email).parameters:
+if "webhook_url_override" not in inspect.signature(send_playbook_email).parameters:
     importlib.reload(ci_agents)
     from ci_agents import (
         GROQ_MODEL,
@@ -193,21 +193,35 @@ with st.sidebar:
     send_email = st.checkbox("Send playbook to my email on run", value=True)
 
     has_email_creds = bool(
-        resolve_secret("GMAIL_MCP_URL")
+        resolve_secret("GMAIL_WEBHOOK_URL")
+        or resolve_secret("GMAIL_MCP_URL")
+        or resolve_secret("RESEND_API_KEY")
         or (resolve_secret("GMAIL_SENDER") and resolve_secret("GMAIL_APP_PASSWORD"))
     )
+    manual_webhook_url = ""
+    manual_resend_key = ""
     manual_gmail_sender = ""
     manual_gmail_pass = ""
     if has_email_creds:
         st.caption("✅ Email transport configured via secrets.")
     else:
-        st.caption("⚠️ `GMAIL_SENDER` / `GMAIL_APP_PASSWORD` not found in secrets.")
-        with st.expander("Configure Gmail Sender (Optional)"):
-            manual_gmail_sender = st.text_input("Sender Gmail", placeholder="yourname@gmail.com")
+        st.caption("⚠️ Email transport not found in secrets.")
+        with st.expander("Configure Email Transport (HTTPS for Cloud)"):
+            st.caption("Streamlit Cloud blocks SMTP ports 465/587. Use a Gmail Apps Script Webhook or Resend API (HTTPS 443).")
+            manual_webhook_url = st.text_input(
+                "Gmail Webhook / MCP URL (HTTPS)",
+                placeholder="https://script.google.com/macros/s/.../exec",
+            )
+            manual_resend_key = st.text_input(
+                "OR Resend API Key (HTTPS)",
+                type="password",
+                placeholder="re_...",
+            )
+            manual_gmail_sender = st.text_input("OR Local Sender Gmail", placeholder="yourname@gmail.com")
             manual_gmail_pass = st.text_input(
                 "16-char Google App Password",
                 type="password",
-                help="Create one at myaccount.google.com/apppasswords (spaces are auto-stripped).",
+                help="Works locally; blocked by Streamlit Cloud outbound SMTP firewall.",
             )
 
     run_btn = st.button("🚀 Run Multi-Agent Studio", type="primary", use_container_width=True)
@@ -241,6 +255,8 @@ if run_btn:
             "send_email": bool(send_email and recipient_email.strip()),
             "gmail_sender": manual_gmail_sender.strip(),
             "gmail_app_password": manual_gmail_pass.strip(),
+            "webhook_url": manual_webhook_url.strip(),
+            "resend_api_key": manual_resend_key.strip(),
             "brief": {},
             "interview_pack": {},
             "roadmap": {},
@@ -457,6 +473,8 @@ else:
                     res,
                     gmail_sender_override=manual_gmail_sender.strip(),
                     gmail_app_password_override=manual_gmail_pass.strip(),
+                    webhook_url_override=manual_webhook_url.strip(),
+                    resend_api_key_override=manual_resend_key.strip(),
                 )
                 if em_res.get("sent"):
                     st.success(em_res.get("message"))
