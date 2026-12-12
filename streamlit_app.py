@@ -5,8 +5,12 @@ Powered by Groq (`openai/gpt-oss-120b`) + LangGraph.
 
 from __future__ import annotations
 
+import importlib
+import inspect
+
 import streamlit as st
 
+import ci_agents
 from ci_agents import (
     GROQ_MODEL,
     build_ci_graph,
@@ -16,6 +20,19 @@ from ci_agents import (
     resolve_secret,
     send_playbook_email,
 )
+
+# Ensure hot-reloads on Streamlit Cloud pick up updated ci_agents signatures
+if "gmail_sender_override" not in inspect.signature(send_playbook_email).parameters:
+    importlib.reload(ci_agents)
+    from ci_agents import (
+        GROQ_MODEL,
+        build_ci_graph,
+        build_playbook_markdown,
+        evaluate_mock_answer,
+        resolve_groq_api_key,
+        resolve_secret,
+        send_playbook_email,
+    )
 
 st.set_page_config(
     page_title="Global CI Leader — Multi-Agent Prep Studio",
