@@ -18,7 +18,6 @@ Architecture (Hybrid Multi-Agent Pattern):
 
 from __future__ import annotations
 
-import html
 import operator
 import os
 import smtplib
@@ -35,6 +34,8 @@ from langchain_groq import ChatGroq
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
 from typing_extensions import TypedDict
+
+from email_template import build_playbook_html
 
 load_dotenv(override=True)
 
@@ -120,8 +121,8 @@ class InterviewQA(BaseModel):
     question: str = Field(description="Realistic, high-bar executive interview question")
     why_they_ask: str = Field(description="What the C-suite/hiring panel is truly testing")
     star_response: str = Field(
-        description="Detailed STAR/CAR model response tailored to the candidate's background, "
-        "including concrete actions and quantified business results (%, $, lead time, OEE)"
+        description="STAR model response as one string with the headings **Situation:**, **Task:**, "
+        "**Action:**, **Result:**, each followed by 2 to 3 '- ' bullet points"
     )
     pro_tip: str = Field(description="Executive delivery tip or common pitfall to avoid")
     follow_up_probe: str = Field(description="Likely follow-up curveball question from the panel")
@@ -294,7 +295,7 @@ def _run_interview_strategist(
     critique: str = "",
 ) -> tuple[dict[str, Any], float]:
     t0 = time.perf_counter()
-    llm = get_groq_llm(api_key, temperature=0.25, max_tokens=3400)
+    llm = get_groq_llm(api_key, temperature=0.25, max_tokens=5000)
 
     critique_block = (
         f"\n\nMAKER-CHECKER CRITIQUE TO ADDRESS IN THIS REVISION:\n{critique}"
@@ -310,6 +311,14 @@ def _run_interview_strategist(
         "and (5) C-Suite Pushback / Boardroom Curveball. "
         "Every STAR response must be concrete, realistic, and include quantified business outcomes "
         "(e.g., OEE %, COPQ $, lead time, working capital, EBITDA). "
+        "Write each star_response as a single string in exactly this layout, with every heading "
+        "on its own line:\n"
+        "**Situation:**\n- ...\n- ...\n\n**Task:**\n- ...\n- ...\n\n"
+        "**Action:**\n- ...\n- ...\n- ...\n\n**Result:**\n- ...\n- ...\n"
+        "Give 2 to 3 bullets under each heading. Each bullet is one or two full sentences that "
+        "clearly explain the point: the business context (Situation), your specific responsibility "
+        "and target (Task), what you did, how and why (Action), and the measured outcome and how it "
+        "was sustained (Result). "
         "Return a JSON object with key 'questions', a list of 5 objects each having: "
         "category, question, why_they_ask, star_response, pro_tip, follow_up_probe."
     )
@@ -577,11 +586,7 @@ def send_playbook_email(
     archetype = state.get("brief", {}).get("target_archetype", "Global CI Leader")
     subject = f"Global CI Leader Prep Playbook — {archetype}"
     body_md = build_playbook_markdown(state)
-    body_html = (
-        "<html><body style='font-family: Arial, sans-serif; line-height: 1.5; color: #1e293b;'>"
-        f"<pre style='white-space: pre-wrap; font-family: Arial, sans-serif;'>{html.escape(body_md)}</pre>"
-        "</body></html>"
-    )
+    body_html = build_playbook_html(state)
 
     # 1. Try HTTPS Gmail Webhook / Remote Gmail MCP (Port 443 — never blocked on Streamlit Cloud)
     mcp_url = resolve_secret("GMAIL_WEBHOOK_URL", webhook_url_override) or resolve_secret(
