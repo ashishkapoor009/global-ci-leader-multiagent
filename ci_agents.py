@@ -594,6 +594,7 @@ def send_playbook_email(
         if mcp_token:
             headers["Authorization"] = f"Bearer {mcp_token}"
         payload = {
+            "token": mcp_token,  # Apps Script cannot read headers; it checks this field
             "to": recipient,
             "subject": subject,
             "body": body_md,
@@ -608,13 +609,26 @@ def send_playbook_email(
         }
         try:
             resp = requests.post(mcp_url, json=payload, headers=headers, timeout=25)
-            if 200 <= resp.status_code < 300:
+            # HTTP 200 alone proves nothing: a Google sign-in page or a script error
+            # page is also 200. Only an explicit {"ok": true} counts as sent.
+            try:
+                reply = resp.json()
+            except ValueError:
+                reply = None
+            if 200 <= resp.status_code < 300 and isinstance(reply, dict) and reply.get("ok") is True:
                 return {
                     "sent": True,
                     "channel": "Gmail HTTPS Webhook / MCP",
                     "message": f"Playbook sent to {recipient} over HTTPS.",
                 }
-            https_errors.append(f"Webhook HTTP {resp.status_code}: {resp.text[:180]}")
+            if reply is None:
+                https_errors.append(
+                    f"Webhook HTTP {resp.status_code} returned a web page instead of JSON. "
+                    "Check that GMAIL_WEBHOOK_URL ends in /exec and the Apps Script deployment "
+                    "has 'Who has access: Anyone'"
+                )
+            else:
+                https_errors.append(f"Webhook HTTP {resp.status_code}: {resp.text[:180]}")
         except Exception as exc:
             https_errors.append(f"Webhook: {exc}")
 
@@ -694,7 +708,8 @@ def send_playbook_email(
             "sent": False,
             "channel": "Gmail SMTP",
             "message": (
-                f"Gmail SMTP blocked/failed ({' | '.join(smtp_errors)}). "
+                (f"{' | '.join(https_errors)}. " if https_errors else "")
+                + f"Gmail SMTP blocked/failed ({' | '.join(smtp_errors)}). "
                 "Streamlit Cloud blocks outbound SMTP ports 465/587 — use GMAIL_WEBHOOK_URL "
                 "(Google Apps Script) or RESEND_API_KEY (HTTPS port 443) in Secrets."
             ),
