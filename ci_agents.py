@@ -22,6 +22,7 @@ import html
 import operator
 import os
 import smtplib
+import ssl
 import time
 from concurrent.futures import ThreadPoolExecutor
 from email.message import EmailMessage
@@ -612,27 +613,50 @@ def send_playbook_email(
     gmail_sender = resolve_secret("GMAIL_SENDER", gmail_sender_override)
     gmail_app_password = resolve_secret("GMAIL_APP_PASSWORD", gmail_app_password_override).replace(" ", "")
     if gmail_sender and gmail_app_password:
+        msg = EmailMessage()
+        msg["Subject"] = subject
+        msg["From"] = gmail_sender
+        msg["To"] = recipient
+        msg.set_content(body_md)
+        msg.add_alternative(body_html, subtype="html")
+
+        ctx = ssl.create_default_context()
+        smtp_errors: list[str] = []
+
+        # Try port 587 (STARTTLS) first, then port 465 (SSL)
         try:
-            msg = EmailMessage()
-            msg["Subject"] = subject
-            msg["From"] = gmail_sender
-            msg["To"] = recipient
-            msg.set_content(body_md)
-            msg.add_alternative(body_html, subtype="html")
-            with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as server:
+            with smtplib.SMTP("smtp.gmail.com", 587, timeout=20) as server:
+                server.ehlo()
+                server.starttls(context=ctx)
+                server.ehlo()
                 server.login(gmail_sender, gmail_app_password)
                 server.send_message(msg)
             return {
                 "sent": True,
-                "channel": "Gmail SMTP",
+                "channel": "Gmail SMTP (587/STARTTLS)",
                 "message": f"Playbook sent to {recipient} from {gmail_sender}.",
             }
-        except Exception as exc:
+        except Exception as exc_587:
+            smtp_errors.append(f"587/STARTTLS: {exc_587}")
+
+        try:
+            with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20, context=ctx) as server:
+                server.ehlo()
+                server.login(gmail_sender, gmail_app_password)
+                server.send_message(msg)
             return {
-                "sent": False,
-                "channel": "Gmail SMTP",
-                "message": f"Gmail SMTP delivery failed: {exc}",
+                "sent": True,
+                "channel": "Gmail SMTP (465/SSL)",
+                "message": f"Playbook sent to {recipient} from {gmail_sender}.",
             }
+        except Exception as exc_465:
+            smtp_errors.append(f"465/SSL: {exc_465}")
+
+        return {
+            "sent": False,
+            "channel": "Gmail SMTP",
+            "message": f"Gmail SMTP delivery failed ({' | '.join(smtp_errors)}).",
+        }
 
     detail = f" (MCP error: {mcp_err})" if mcp_err else ""
     return {
